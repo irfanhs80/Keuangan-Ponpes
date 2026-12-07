@@ -112,6 +112,9 @@ jobs:
       - name: Get Flutter dependencies
         working-directory: android-project
         run: flutter pub get
+      - name: Generate application launcher icons
+        working-directory: android-project
+        run: dart run flutter_launcher_icons
       - name: Fix compileSdk plugin file_picker
         working-directory: android-project
         shell: bash
