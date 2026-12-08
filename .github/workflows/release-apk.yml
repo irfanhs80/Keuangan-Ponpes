@@ -178,9 +178,8 @@ jobs:
 
           test -s android/app/upload-keystore.jks
           echo "Keystore berhasil disiapkan."
-          
-      echo "Memeriksa checksum keystore:"
-sha256sum android/app/upload-keystore.jks
+          echo "Memeriksa checksum keystore:"
+          sha256sum android/app/upload-keystore.jks
       - name: Validasi keystore
         working-directory: android-project
         env:
