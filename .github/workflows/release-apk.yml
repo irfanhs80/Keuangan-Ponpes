@@ -178,6 +178,24 @@ jobs:
 
           test -s android/app/upload-keystore.jks
           echo "Keystore berhasil disiapkan."
+          
+      - name: Validasi keystore
+        working-directory: android-project
+        env:
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          keytool -list \
+            -storetype PKCS12 \
+            -keystore android/app/upload-keystore.jks \
+            -storepass "$KEYSTORE_PASSWORD" \
+            -alias "$KEY_ALIAS" \
+            > /dev/null
+
+          echo "VALIDASI KEYSTORE BERHASIL"
 
       # Mengatur Gradle agar APK release memakai keystore permanen
       - name: Konfigurasi tanda tangan APK Release
