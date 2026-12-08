@@ -1,3 +1,4 @@
+
 name: Build Laporan Keuangan APK dari ZIP
 
 on:
@@ -15,6 +16,7 @@ jobs:
   build:
     runs-on: ubuntu-latest
     timeout-minutes: 60
+
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -52,33 +54,24 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-
           SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
-
           if [[ -z "$SDK_ROOT" ]]; then
             echo "ERROR: Android SDK path tidak ditemukan."
             exit 1
           fi
-
           SDKMANAGER=$(find "$SDK_ROOT/cmdline-tools" \
             -type f -name sdkmanager -print | sort -V | tail -n 1)
-
           if [[ -z "$SDKMANAGER" ]]; then
             echo "ERROR: sdkmanager tidak ditemukan."
             exit 1
           fi
-
-          echo "Menggunakan SDK Manager: $SDKMANAGER"
-
           yes | "$SDKMANAGER" --licenses || true
-
           "$SDKMANAGER" --install \
             "platform-tools" \
             "platforms;android-36" \
             "build-tools;36.0.0"
-
           "$SDKMANAGER" --list_installed
-          
+
       - name: Set up Flutter
         uses: subosito/flutter-action@v2
         with:
@@ -107,32 +100,29 @@ jobs:
             echo "ERROR: file Gradle aplikasi tidak ditemukan."
             exit 1
           fi
-          grep -n 'compileSdk' android/app/build.gradle* || true
 
       - name: Get Flutter dependencies
         working-directory: android-project
         run: flutter pub get
+
       - name: Generate application launcher icons
         working-directory: android-project
         run: dart run flutter_launcher_icons
+
       - name: Fix compileSdk plugin file_picker
         working-directory: android-project
         shell: bash
         run: |
           set -euo pipefail
-
           PUB_CACHE="${PUB_CACHE:-$HOME/.pub-cache}"
-
           python3 - <<'PY'
           import os
           import re
           from pathlib import Path
 
           cache = Path(os.environ.get(
-              "PUB_CACHE",
-              str(Path.home() / ".pub-cache")
+              "PUB_CACHE", str(Path.home() / ".pub-cache")
           ))
-
           matches = list(cache.glob(
               "hosted/pub.dev/file_picker-*/android/build.gradle"
           )) + list(cache.glob(
@@ -146,24 +136,186 @@ jobs:
 
           for file in matches:
               content = file.read_text()
-
               updated = re.sub(
                   r'(?m)^(\s*compileSdk(?:Version)?\s*(?:=\s*)?)(?:flutter\.compileSdkVersion|34)\b',
                   r'\g<1>36',
                   content
               )
-
               if updated != content:
                   file.write_text(updated)
                   print(f"compileSdk diperbarui: {file}")
-              else:
-                  print(f"Tidak ada pola SDK 34 yang cocok: {file}")
-
-              print("\n".join(
-                  line for line in file.read_text().splitlines()
-                  if "compileSdk" in line
-              ))
           PY
+
+      # Memasang keystore permanen dari GitHub Secrets
+      - name: Siapkan keystore permanen
+        working-directory: android-project
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          for name in KEYSTORE_BASE64 KEYSTORE_PASSWORD KEY_ALIAS KEY_PASSWORD; do
+            if [[ -z "${!name:-}" ]]; then
+              echo "ERROR: GitHub Secret $name belum tersedia."
+              exit 1
+            fi
+          done
+
+          mkdir -p android/app
+          printf '%s' "$KEYSTORE_BASE64" | base64 --decode \
+            > android/app/upload-keystore.jks
+
+          cat > android/key.properties <<EOF
+          storePassword=$KEYSTORE_PASSWORD
+          keyPassword=$KEY_PASSWORD
+          keyAlias=$KEY_ALIAS
+          storeFile=upload-keystore.jks
+          EOF
+
+          test -s android/app/upload-keystore.jks
+          echo "Keystore berhasil disiapkan."
+
+      # Mengatur Gradle agar APK release memakai keystore permanen
+      - name: Konfigurasi tanda tangan APK Release
+        working-directory: android-project
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          python3 - <<'PY'
+          from pathlib import Path
+          import re
+
+          kts = Path("android/app/build.gradle.kts")
+          groovy = Path("android/app/build.gradle")
+
+          if kts.exists():
+              file = kts
+              content = file.read_text()
+
+              imports = (
+                  "import java.io.FileInputStream\n"
+                  "import java.util.Properties\n"
+              )
+              if "import java.util.Properties" not in content:
+                  content = imports + content
+
+              if "val keystoreProperties = Properties()" not in content:
+                  block = '''
+          val keystoreProperties = Properties()
+          val keystorePropertiesFile = rootProject.file("key.properties")
+          require(keystorePropertiesFile.exists()) {
+              "File android/key.properties tidak ditemukan"
+          }
+          keystoreProperties.load(FileInputStream(keystorePropertiesFile))
+
+          '''
+                  content = re.sub(
+                      r'(?m)^android\s*\{',
+                      block + 'android {',
+                      content,
+                      count=1
+                  )
+
+              signing = '''
+              signingConfigs {
+                  create("release") {
+                      keyAlias = keystoreProperties["keyAlias"] as String
+                      keyPassword = keystoreProperties["keyPassword"] as String
+                      storeFile = file(keystoreProperties["storeFile"] as String)
+                      storePassword = keystoreProperties["storePassword"] as String
+                  }
+              }
+
+              '''
+              if 'create("release")' not in content:
+                  content, count = re.subn(
+                      r'(?m)^(\s*)buildTypes\s*\{',
+                      signing + r'\1buildTypes {',
+                      content,
+                      count=1
+                  )
+                  if count != 1:
+                      raise SystemExit("Blok buildTypes Kotlin DSL tidak ditemukan.")
+
+              content, count = re.subn(
+                  r'signingConfig\s*=\s*signingConfigs\.getByName\("debug"\)',
+                  'signingConfig = signingConfigs.getByName("release")',
+                  content,
+                  count=1
+              )
+              if count != 1:
+                  raise SystemExit("Konfigurasi signing debug tidak ditemukan.")
+
+              file.write_text(content)
+
+          elif groovy.exists():
+              file = groovy
+              content = file.read_text()
+
+              imports = (
+                  "import java.io.FileInputStream\n"
+                  "import java.util.Properties\n"
+              )
+              if "import java.util.Properties" not in content:
+                  content = imports + content
+
+              if "keystoreProperties = new Properties()" not in content:
+                  block = '''
+          def keystoreProperties = new Properties()
+          def keystorePropertiesFile = rootProject.file('key.properties')
+          keystoreProperties.load(new FileInputStream(keystorePropertiesFile))
+
+          '''
+                  content = re.sub(
+                      r'(?m)^android\s*\{',
+                      block + 'android {',
+                      content,
+                      count=1
+                  )
+
+              signing = '''
+              signingConfigs {
+                  release {
+                      keyAlias keystoreProperties['keyAlias']
+                      keyPassword keystoreProperties['keyPassword']
+                      storeFile file(keystoreProperties['storeFile'])
+                      storePassword keystoreProperties['storePassword']
+                  }
+              }
+
+              '''
+              if not re.search(r'(?m)^\s*signingConfigs\s*\{', content):
+                  content, count = re.subn(
+                      r'(?m)^(\s*)buildTypes\s*\{',
+                      signing + r'\1buildTypes {',
+                      content,
+                      count=1
+                  )
+                  if count != 1:
+                      raise SystemExit("Blok buildTypes Groovy tidak ditemukan.")
+
+              content, count = re.subn(
+                  r'signingConfig\s+signingConfigs\.debug',
+                  'signingConfig signingConfigs.release',
+                  content,
+                  count=1
+              )
+              if count != 1:
+                  raise SystemExit("Konfigurasi signing debug tidak ditemukan.")
+
+              file.write_text(content)
+
+          else:
+              raise SystemExit("File Gradle aplikasi tidak ditemukan.")
+
+          print("Konfigurasi signing release berhasil ditambahkan.")
+          PY
+
       - name: Build release APK
         working-directory: android-project
         run: flutter build apk --release
